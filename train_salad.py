@@ -1,5 +1,8 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
+from collections import Counter
+from time import perf_counter
+from ablation import directory, record, save_stats
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
@@ -71,8 +74,7 @@ def main():
         pretrain_penalty = False
 
     # create output dir
-    train_output_dir = os.path.join(config.output_dir, config.category)
-    os.makedirs(train_output_dir, exist_ok=True)
+    train_output_dir = directory(config, training=True)
 
     full_train_set = ImageFolderWithoutTarget(
         os.path.join(dataset_path, config.category, 'train'),
@@ -92,7 +94,7 @@ def main():
     test_set.seg = False
     test_seg_set.seg = True
 
-    train_set = ImageFolderWithoutTargetWithSeg(full_train_set, full_train_seg_set)
+    train_set = ImageFolderWithoutTargetWithSeg(full_train_set, full_train_seg_set, config)
     test_set = ImageFolderWithPathWithSeg(test_set, test_seg_set)
 
     validation_set = ImageFolderWithoutTarget(
@@ -178,9 +180,15 @@ def main():
     
     train_set.train = True
 
+    attempts, successes = Counter(), Counter()
+    started = perf_counter()
     tqdm_obj = tqdm(range(config.train_steps))
-    for iteration, (img, seg, anom_seg, mask, _), image_penalty in zip(
+    for iteration, (img, seg, anom_seg, mask, _, methods), image_penalty in zip(
             tqdm_obj, train_loader_infinite, penalty_loader_infinite):
+        method = methods[0]
+        if method != 'normal':
+            attempts[method] += 1
+            successes[method] += int(not torch.equal(seg, anom_seg))
         image_st, image_ae = img
         image_st = normalize(image_st)
         image_ae = normalize(image_ae)
@@ -300,6 +308,7 @@ def main():
             comp_unet.train()
             train_set.train = True
 
+    save_stats(train_output_dir, perf_counter()-started, attempts, successes, config.train_steps)
     train_set.train = False
     teacher.eval()
     student.eval()
@@ -327,11 +336,12 @@ def main():
         teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
     feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std)
     q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area)
-    auc, auc_img, auc_mlp, auc_comp = test(
+    auc, auc_img, auc_mlp, auc_comp, detailed_auc = test(
         test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
-        q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_eff_start=q_eff_start, q_eff_end=q_eff_end, q_ae_end=q_ae_end, q_seg_start=q_seg_start, q_seg_end=q_seg_end, q_start_mah=q_start_mah, q_end_mah=q_end_mah, desc='Final inference')
+        q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_eff_start=q_eff_start, q_eff_end=q_eff_end, q_ae_end=q_ae_end, q_seg_start=q_seg_start, q_seg_end=q_seg_end, q_start_mah=q_start_mah, q_end_mah=q_end_mah, desc='Final inference', return_details=True)
+    record(train_output_dir, config, auc, auc_comp, detailed_auc, 'final')
     print('Final image auc: {:.4f}, img {:.4f}, maha {:.4f}, comp {:.4f}'.format(auc, auc_img, auc_mlp, auc_comp))
     results = {
         "Iteration": [iteration],

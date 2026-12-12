@@ -1,3 +1,4 @@
+from synthesis import choose, synthesize
 from torch import nn
 from torchvision.datasets import ImageFolder
 from torch.utils.data import Dataset
@@ -77,7 +78,7 @@ def rand_perlin_2d(shape, res, fade=lambda t: 6 * t**5 - 15 * t**4 + 10 * t**3):
         torch.lerp(n00, n10, t[..., 0]), torch.lerp(n01, n11, t[..., 0]), t[..., 1]
     )
 
-def get_perlin_noise(x0):
+def get_perlin_noise(x0, trace=None):
     perlin_scale = 6
     min_perlin_scale = 0
     perlin_scalex = 2 ** (
@@ -86,6 +87,8 @@ def get_perlin_noise(x0):
     perlin_scaley = 2 ** (
         torch.randint(min_perlin_scale, perlin_scale, (1,)).numpy()[0]
     )
+    if trace is not None:
+        trace.update(grid=[int(perlin_scalex), int(perlin_scaley)], rotation_range=[-90,90], threshold=.5)
     noiseMap = rand_perlin_2d(
         (x0.shape[1], x0.shape[2]), (perlin_scalex, perlin_scaley)
     )
@@ -95,8 +98,8 @@ def get_perlin_noise(x0):
     noiseMap = noiseMap.astype(int).astype(float)
     return torch.FloatTensor(noiseMap)
 
-def create_draem_anomalies(anom_seg_mask, diff_seg_mask):
-    mask = get_perlin_noise(anom_seg_mask)
+def create_draem_anomalies(anom_seg_mask, diff_seg_mask, trace=None):
+    mask = get_perlin_noise(anom_seg_mask, trace)
     C = anom_seg_mask.shape[0]
     ci = torch.randint(C, (1,)).item()
 
@@ -106,6 +109,8 @@ def create_draem_anomalies(anom_seg_mask, diff_seg_mask):
     mask = torch.logical_and(mask, 1-anom_seg_mask[ci, :, :]).type(
         torch.FloatTensor
     )
+    if trace is not None:
+        trace.update(target=ci)
     idx = torch.where(anom_seg_mask == mask.expand(C, -1, -1))
     anom_seg_mask[idx] = 0
     anom_seg_mask[ci, :, :] = torch.maximum(mask, anom_seg_mask[ci, :, :])
@@ -161,7 +166,7 @@ def get_connected_components(mask):
     
     return components_list, components_ci
 
-def change_label_same_img(seg_mask, diff_seg_mask):
+def change_label_same_img(seg_mask, diff_seg_mask, trace=None):
     x, y = torch.randint(0, seg_mask.shape[-1], (2,))
     mask = torch.zeros((256, 256))
     recon_mask = torch.zeros((256, 256))
@@ -169,9 +174,13 @@ def change_label_same_img(seg_mask, diff_seg_mask):
     for _ in range(n_new_labels):
 
         component_list, ci_list = get_connected_components(seg_mask)
+        if not component_list:
+            return mask, torch.zeros_like(mask), seg_mask
         i = torch.randint(0, len(component_list), (1,)).item()
         connected_component, ci = component_list[i], ci_list[i]
 
+        if trace is not None:
+            trace.update(source=int(ci))
         mask[connected_component] = 1
         dilated_mask = binary_dilation(mask.numpy(), structure=[[1,1,1], [1,1,1], [1,1,1]])
 
@@ -179,8 +188,12 @@ def change_label_same_img(seg_mask, diff_seg_mask):
         dilated_mask[mask.numpy() == 1] = 0 
 
         neighbor_channels = torch.where((seg_mask[:, dilated_mask]).sum(dim=(1)) > 0)[0]
+        if not len(neighbor_channels):
+            return torch.zeros_like(mask), recon_mask, seg_mask
         ci = neighbor_channels[torch.randint(0,len(neighbor_channels), (1,)).item()]
         
+        if trace is not None:
+            trace.update(replacement=int(ci))
         recon_mask[connected_component] = 1
 
         seg_mask[:, connected_component] = 0
@@ -194,16 +207,23 @@ def change_label_same_img(seg_mask, diff_seg_mask):
     
     return mask, recon_mask, seg_mask
 
-def copy_label_diff_img(seg_mask, diff_seg_mask):
+def copy_label_diff_img(seg_mask, diff_seg_mask, trace=None):
     mask = torch.zeros((256, 256))
     n_new_labels = 1
     for _ in range(n_new_labels):
     
         component_list, ci_list = get_connected_components(diff_seg_mask)
+        if not component_list:
+            return mask, torch.zeros_like(mask), seg_mask
         i = torch.randint(0, len(component_list), (1,)).item()
         connected_component, ci = component_list[i], ci_list[i]
         mask[connected_component] = 1
-        mask = mask_aug(mask.unsqueeze(0)).squeeze()
+        if trace is None:
+            mask = mask_aug(mask.unsqueeze(0)).squeeze()
+        else:
+            angle = transforms.RandomRotation.get_params(mask_aug.transforms[0].degrees)
+            trace.update(donor_class=int(ci), angle=angle)
+            mask = transforms.functional.rotate(mask.unsqueeze(0), angle).squeeze()
         mask = mask.to(torch.bool).unsqueeze(0)
         mask = mask.repeat((seg_mask.shape[0],1,1))
 
@@ -215,9 +235,9 @@ def copy_label_diff_img(seg_mask, diff_seg_mask):
         mask = recon_mask
     return mask, recon_mask, seg_mask
 
-def copy_and_change(seg_mask, diff_seg_mask):
-    mask_1, recon_mask_1, seg_mask = change_label_same_img(seg_mask, diff_seg_mask)
-    mask_2, recon_mask_2, seg_mask = copy_label_diff_img(seg_mask, diff_seg_mask)
+def copy_and_change(seg_mask, diff_seg_mask, trace=None):
+    mask_1, recon_mask_1, seg_mask = change_label_same_img(seg_mask, diff_seg_mask, trace)
+    mask_2, recon_mask_2, seg_mask = copy_label_diff_img(seg_mask, diff_seg_mask, trace)
     mask = torch.maximum(mask_1, mask_2)
     recon_mask = torch.maximum(recon_mask_1, recon_mask_2) 
     return mask, recon_mask, seg_mask
@@ -245,7 +265,9 @@ def read_mask(img, num_cls):
 
 class ImageFolderWithoutTargetWithSeg(Dataset):
 
-    def __init__(self, dataset1, dataset2):
+    def __init__(self, dataset1, dataset2, config=None):
+        self.config = config
+        self.generator = None
         self.dataset1 = dataset1
         self.dataset2 = dataset2
         self.train = False
@@ -260,10 +282,30 @@ class ImageFolderWithoutTargetWithSeg(Dataset):
         diff_seg = self.dataset2.__getitem__(random_index)
         
         mask, recon_mask, anom_seg = torch.zeros((256,256)), torch.ones((256,256)), deepcopy(seg)
+        method = "normal"
         if self.train and torch.rand((1,)).item() > 0.5:
             idx = torch.randint(0,len(self.mask_fns),(1,)).item()
             mask, recon_mask, anom_seg = self.mask_fns[idx](anom_seg, diff_seg)
+            method = self.mask_fns[idx].__name__
+            # Keep all legacy draws (including donor augmentation) on the same
+            # stream in every arm. Only the chosen output reaches the loss.
+            if self.config and self.config.anomaly_mode != "baseline":
+                if self.generator is None:
+                    streams = np.random.SeedSequence(
+                        [self.config.seed, torch.initial_seed()]
+                    ).spawn(2)
+                    self.selector, self.generator = map(np.random.default_rng, streams)
+                selected = choose(self.config, self.selector)
+                if selected:
+                    method = selected
+                    mask, recon_mask, anom_seg, _ = synthesize(seg, selected, self.generator, self.config)
+            if torch.equal(seg, anom_seg):
+                # A legacy paste can exactly overlap the same class.
+                mask = torch.zeros_like(mask)
+                recon_mask = torch.zeros_like(recon_mask)
             recon_mask = 1 - recon_mask
+        if self.train and self.config:
+            return img, seg, anom_seg, mask, recon_mask, method
 
         return img, seg, anom_seg, mask, recon_mask
 
