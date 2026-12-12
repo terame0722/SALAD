@@ -97,6 +97,83 @@ class Geometry(unittest.TestCase):
             self.assertFalse(mask.any())
             self.assertTrue(torch.equal(out, self.seg))
 
+    def set_labels(self, labels):
+        self.seg = torch.nn.functional.one_hot(labels, 6).permute(2, 0, 1).float()
+
+    def test_mixed_ring(self):
+        # Two different, touching rectangles. Neither has a uniform ring.
+        labels = torch.zeros(128, 128, dtype=torch.long)
+        labels[50:60, 50:68] = 2
+        labels[60:70, 50:68] = 3
+        self.set_labels(labels)
+        _, _, _, info = synthesize(
+            self.seg, "scaling", np.random.default_rng(1), self.cfg
+        )
+        self.assertEqual(info["failure"], "no_part")
+        self.assertEqual(info["excluded"]["mixed"], 2)
+        self.cfg.support_mode = "adaptive"
+        mask, exc, out, info = synthesize(
+            self.seg, "scaling", np.random.default_rng(1), self.cfg
+        )
+        self.assertTrue(info["success"])
+        other = 5 - info["classes"][0]
+        self.assertTrue(torch.equal(out[other], self.seg[other]))
+        self.assertTrue(torch.equal(mask, (out != self.seg).any(0)))
+        self.assertTrue(torch.equal(mask, exc))
+        _, _, out, info = synthesize(
+            self.seg, "swapping", np.random.default_rng(1), self.cfg
+        )
+        self.assertTrue(info["success"])
+        self.assertTrue(torch.equal(out[2], self.seg[3]))
+        self.assertTrue(torch.equal(out[3], self.seg[2]))
+
+    def test_fill_two_backings(self):
+        labels = torch.zeros(128, 128, dtype=torch.long)
+        labels[:, 64:] = 1
+        labels[52:76, 50:78] = 2
+        self.set_labels(labels)
+        self.cfg.support_mode = "adaptive"
+        _, _, out, info = synthesize(
+            self.seg, "scaling", np.random.default_rng(7), self.cfg
+        )
+        self.assertTrue(info["success"])
+        self.assertEqual(out.argmax(0)[64, 50], 0)
+        self.assertEqual(out.argmax(0)[64, 77], 1)
+        self.assertTrue(torch.equal(out.sum(0), torch.ones_like(labels)))
+        _, _, out, info = synthesize(
+            self.seg, "swapping", np.random.default_rng(7), self.cfg
+        )
+        self.assertEqual(info["failure"], "one_class")
+        self.assertTrue(torch.equal(out, self.seg))
+
+    def test_protect_neighbors(self):
+        labels = torch.zeros(128, 128, dtype=torch.long)
+        labels[50:64, 50:64] = 2
+        self.cfg.support_mode = "adaptive"
+        self.cfg.scales = [2.0]
+        self.cfg.attempts = 1
+        for cls, x, reason in [(3, 66, "collision_or_support"), (2, 71, "merge")]:
+            case = labels.clone()
+            case[55:57, x : x + 2] = cls  # Too small for selection, still protected.
+            self.set_labels(case)
+            mask, exc, out, info = synthesize(
+                self.seg, "scaling", np.random.default_rng(1), self.cfg
+            )
+            self.assertEqual(info["rejected"][reason], 1)
+            self.assertFalse(info["success"])
+            self.assertFalse((mask + exc).any())
+            self.assertTrue(torch.equal(out, self.seg))
+
+    def test_adaptive_all_methods(self):
+        from argparser import get_argparse
+        from synthesis import METHODS
+
+        self.cfg.support_mode = get_argparse(
+            ["--support_mode", "adaptive"]
+        ).support_mode
+        for method in METHODS:
+            self.check_transform(method)
+
 
 class Integration(unittest.TestCase):
     def test_switches_and_stream(self):

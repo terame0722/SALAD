@@ -37,6 +37,12 @@ def get_argparse(argv=None, preview=False):
     parser.add_argument("--scales", type=float, nargs="+", default=[0.6, 1.5])
     parser.add_argument("--distances", type=float, nargs="+", default=[24, 48])
     parser.add_argument("--angles", type=float, nargs="+", default=[-90, -45, 45, 90])
+    parser.add_argument(
+        "--support_mode",
+        choices=("strict", "adaptive"),
+        default="strict",
+        help="Require a uniform ring or allow contacts while protecting other parts",
+    )
     parser.add_argument("--min_area", type=int, default=64)
     parser.add_argument("--max_fraction", type=float, default=0.12)
     parser.add_argument("--exclude_classes", type=int, nargs="+", default=[])

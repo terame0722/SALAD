@@ -1,5 +1,6 @@
 """Forced per-method previews using only aligned train/good pairs."""
 
+from collections import Counter
 import csv
 import json
 from pathlib import Path
@@ -79,6 +80,7 @@ def preview(cfg, category):
         folder.mkdir()
         fn = next((f for f in legacy if f.__name__ == name), None)
         count = 0
+        failures, retries, excluded_counts = Counter(), Counter(), Counter()
         with (folder / "samples.jsonl").open("x", encoding="utf8") as log:
             for i in selected:
                 path = maps[i]
@@ -89,9 +91,12 @@ def preview(cfg, category):
                     mask, excluded, out = fn(seg.clone(), read(donor), info)
                 else:
                     mask, excluded, out, info = synthesize(seg, name, rng, cfg)
+                    retries.update(info["rejected"])
+                    excluded_counts.update(info["excluded"])
                 diff = (seg != out).any(0)
                 success = bool(diff.any())
                 if not success:
+                    failures[info.get("failure", "unchanged")] += 1
                     mask = torch.zeros_like(mask)
                     excluded = torch.zeros_like(excluded)
                 count += success
@@ -120,8 +125,17 @@ def preview(cfg, category):
         rates[name] = dict(
             successes=count, attempts=len(selected), rate=count / len(selected)
         )
+        if not fn:
+            rates[name]["failures"] = dict(failures)
+            rates[name]["rejected_attempts"] = dict(retries)
+            rates[name]["excluded_components"] = dict(excluded_counts)
     (root / "rates.json").write_text(json.dumps(rates, indent=2))
-    print(category, rates)
+    print(category)
+    for method, data in rates.items():
+        print(
+            f"  {method} {data['successes']}/{data['attempts']}",
+            data.get("failures", {}),
+        )
 
 
 if __name__ == "__main__":

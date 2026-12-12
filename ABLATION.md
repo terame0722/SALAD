@@ -19,13 +19,36 @@
 既存の無変化例まで原版とビット一致する保証はない。
 
 新手法は synthesis.py で同じ画像内の成分自体を変形。8近傍、クラス0を背景と仮定。
-面積64画素以上、画像の12%以下、端に非接触、周囲1画素が単一クラスの候補のみ。
+既定の `--support_mode strict` は面積64画素以上、画像の12%以下、端に非接触、周囲1画素が単一クラスの候補のみ。
 元の穴はその周囲クラスで埋める。重心基準の最近傍アフィン変換を使い、移動・交換は整数シフト。
 交換は異クラスで共通の下地が必要。はみ出し、他部品との接触・重なり、分裂、
 期待面積から15%超のずれ、差分不足は棄却する。成功時の両マスクは実ラベル差分。
 Dataset で除外領域を反転したものが recon_mask。失敗時は正常コピー、mask=0、recon_mask=1。
 train_salad.py は正常例も連結し、AE の再構成教師は正常 seg 全体、U-Net の教師は mask。
 recon_mask は損失で未使用。訓練の集計時だけ第6返値に手法名を追加。検証・評価では合成しない。
+
+### 複数クラスに接する部品の比較
+
+`--support_mode adaptive` を明示すると、面積と端の条件は維持し、他クラスの部品との接触を許す。
+背景0と面積上限を超える連結成分を下地と仮定する。周囲1画素に下地があれば候補とし、
+空いた画素はその周囲で最も近い下地画素のラベルで埋める。最も多く接する下地クラスを記録し、
+移動先ではそのクラスの下地と選択部品が空けた画素だけを使う。交換は同じ主な下地を持つ
+異クラスの組に限定する。小さい領域の上書き、同クラスとの結合、前景クラス別の連結成分数の変化を棄却する。
+大きい領域が実際に下地である保証はなく、正常RGBとの目視比較が必要。
+
+既存の inspect02 と比較する例。研究室PCで SALAD-lab から実行する。
+
+```bat
+python visualize_synthesis.py -c all --anomaly_mode all --new_only --support_mode adaptive --experiment inspect03 --samples 30 --seed 42 --mvtec_loco_path ..\SALAD\data\mvtec_loco --mvtec_loco_seg_path ..\SALAD\data\mvtec_loco_composition_maps
+```
+
+同じデータ・seed で同じ正常画像を抽出する。候補数や再試行数が変わるため個々の変形パラメータは一致しない。
+`rates.json` の failures は画像ごとの失敗理由（no_part は候補なし、one_class は異クラスなし、
+different_support は共通の主な下地なし、rejected_after_selection は選択後に全試行棄却）。
+rejected_attempts は成功画像での途中の棄却も含む延べ試行数、excluded_components は候補から除外された成分数。
+同じ画像の成分数を4手法で重複加算しない。従来の diagnose_inspect02.py は strict 専用。
+学習に採用する場合も同じ --support_mode を指定し、設定ごとに別の --experiment を使う。
+合成が成立しない場合は正常例を返すため、成功率0の条件をその手法の効果として解釈しない。
 
 ## 抽選設計
 
